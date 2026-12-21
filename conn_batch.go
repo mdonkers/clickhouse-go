@@ -343,11 +343,15 @@ func (b *batch) Reset(ctx context.Context) error {
 		return b.err
 	}
 
-	// Close current query session if it's still open
+	// Close current query session if it's still open, and return its connection:
+	// resetConnection below acquires a new one and overwrites b.conn.
 	if !b.sent && !b.released {
 		if err := b.closeQuery(); err != nil {
+			b.sent = true
+			b.release(err)
 			return err
 		}
+		b.release(nil)
 	}
 
 	// Reset batch state
@@ -359,7 +363,14 @@ func (b *batch) Reset(ctx context.Context) error {
 	b.block.Reset()
 
 	// Re-establish INSERT session with the server
-	return b.resetConnection()
+	if err := b.resetConnection(); err != nil {
+		// resetConnection's own release is a no-op on this path (released was still true when it
+		// failed), so the acquired connection is returned here.
+		b.sent = true
+		b.release(err)
+		return err
+	}
+	return nil
 }
 
 type batchColumn struct {

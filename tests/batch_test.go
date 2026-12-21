@@ -282,3 +282,85 @@ func TestBatchResetAfterError(t *testing.T) {
 	err = batch.Reset(ctx)
 	require.Error(t, err)
 }
+
+// TestBatchResetReleasesConnectionOnFailure verifies that a Reset whose new INSERT
+// session fails returns the connection it acquired to the pool.
+func TestBatchResetReleasesConnectionOnFailure(t *testing.T) {
+	te, err := GetTestEnvironment(testSet)
+	require.NoError(t, err)
+	opts := ClientOptionsFromEnv(te, clickhouse.Settings{}, false)
+	opts.MaxOpenConns = 4
+	conn, err := GetConnectionWithOptions(&opts)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+
+	require.NoError(t, conn.Exec(ctx, "DROP TABLE IF EXISTS test_batch_reset_release"))
+	require.NoError(t, conn.Exec(ctx, "DROP TABLE IF EXISTS test_batch_reset_release_moved"))
+	require.NoError(t, conn.Exec(ctx, `
+		CREATE TABLE test_batch_reset_release (
+			id UInt64
+		) ENGINE = MergeTree() ORDER BY id
+	`))
+	defer conn.Exec(ctx, "DROP TABLE IF EXISTS test_batch_reset_release")
+	defer conn.Exec(ctx, "DROP TABLE IF EXISTS test_batch_reset_release_moved")
+
+	batch, err := conn.PrepareBatch(ctx, "INSERT INTO test_batch_reset_release (id)")
+	require.NoError(t, err)
+
+	for i := 0; i < 2*opts.MaxOpenConns; i++ {
+		require.NoError(t, batch.Append(uint64(i)))
+		require.NoError(t, batch.Send())
+
+		require.NoError(t, conn.Exec(ctx, "RENAME TABLE test_batch_reset_release TO test_batch_reset_release_moved"))
+		require.Error(t, batch.Reset(ctx))
+		require.Equal(t, 0, conn.Stats().Open, "failed Reset must return its connection")
+		require.NoError(t, conn.Exec(ctx, "RENAME TABLE test_batch_reset_release_moved TO test_batch_reset_release"))
+
+		require.NoError(t, batch.Reset(ctx), "Reset must be retryable after a failure")
+	}
+	require.NoError(t, batch.Abort())
+	require.Equal(t, 0, conn.Stats().Open)
+
+	var totalRows uint64
+	require.NoError(t, conn.QueryRow(ctx, "SELECT count() FROM test_batch_reset_release").Scan(&totalRows))
+	require.Equal(t, uint64(2*opts.MaxOpenConns), totalRows)
+}
+
+// TestBatchResetReleasesUnsentConnection verifies that Reset on a batch that was
+// never sent returns the open INSERT session's connection before acquiring a new one.
+func TestBatchResetReleasesUnsentConnection(t *testing.T) {
+	te, err := GetTestEnvironment(testSet)
+	require.NoError(t, err)
+	opts := ClientOptionsFromEnv(te, clickhouse.Settings{}, false)
+	opts.MaxOpenConns = 4
+	conn, err := GetConnectionWithOptions(&opts)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+
+	require.NoError(t, conn.Exec(ctx, "DROP TABLE IF EXISTS test_batch_reset_unsent"))
+	require.NoError(t, conn.Exec(ctx, `
+		CREATE TABLE test_batch_reset_unsent (
+			id UInt64
+		) ENGINE = MergeTree() ORDER BY id
+	`))
+	defer conn.Exec(ctx, "DROP TABLE IF EXISTS test_batch_reset_unsent")
+
+	batch, err := conn.PrepareBatch(ctx, "INSERT INTO test_batch_reset_unsent (id)")
+	require.NoError(t, err)
+
+	for i := 0; i < 2*opts.MaxOpenConns; i++ {
+		require.NoError(t, batch.Append(uint64(i)))
+		require.Equal(t, 1, conn.Stats().Open)
+		require.NoError(t, batch.Reset(ctx))
+		require.Equal(t, 1, conn.Stats().Open, "Reset must not hold two connections")
+	}
+	require.NoError(t, batch.Append(uint64(42)))
+	require.NoError(t, batch.Send())
+	require.Equal(t, 0, conn.Stats().Open)
+
+	var totalRows uint64
+	require.NoError(t, conn.QueryRow(ctx, "SELECT count() FROM test_batch_reset_unsent").Scan(&totalRows))
+	require.Equal(t, uint64(1), totalRows, "rows appended before Reset are discarded")
+}
