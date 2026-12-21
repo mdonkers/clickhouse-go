@@ -292,6 +292,7 @@ func TestBatchResetReleasesConnectionOnFailure(t *testing.T) {
 	opts.MaxOpenConns = 4
 	conn, err := GetConnectionWithOptions(&opts)
 	require.NoError(t, err)
+	CleanupNativeConn(t, conn)
 
 	ctx := context.Background()
 
@@ -336,6 +337,7 @@ func TestBatchResetReleasesUnsentConnection(t *testing.T) {
 	opts.MaxOpenConns = 4
 	conn, err := GetConnectionWithOptions(&opts)
 	require.NoError(t, err)
+	CleanupNativeConn(t, conn)
 
 	ctx := context.Background()
 
